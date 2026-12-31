@@ -1,153 +1,107 @@
+"""Distances between intermediate features.
+
+Every function takes two tensors of shape ``(B, L, T, C)`` (batch, layers,
+tokens, channels) and returns one score per batch element, shape ``(B,)``.
+"""
 import torch
 import torch.nn.functional as F
-import torch.nn as nn
-import numpy as np
 from ot.lp import wasserstein_1d
 
-def KL_div(p_output, q_output, get_softmax=True, epsilon=1e-10):
-    KLDivLoss = nn.KLDivLoss(reduction='none')
-    if get_softmax:
-        p_output = F.softmax(p_output, dim=0) + epsilon
-        q_output = F.softmax(q_output, dim=0) + epsilon
-    
-    # Ensure no values are below epsilon
-    p_output = torch.clamp(p_output, min=epsilon)
-    q_output = torch.clamp(q_output, min=epsilon)
+WINDOW = 8
 
-    # Compute logs after clamping
-    p_log = torch.log(p_output)
-    q_log = torch.log(q_output)
-    
-    # Use KLDivLoss directly on clamped and logged outputs
-    part1 = KLDivLoss(q_log, p_output).sum(dim=0)
-    part2 = KLDivLoss(p_log, q_output).sum(dim=0)
 
-    part1[part1 == float('inf')] = 0
-    part2[part2 == float('inf')] = 0
+def l2(x, y):
+    return ((x - y) ** 2).mean(dim=(2, 3)).float().sum(dim=1)
 
-    return (part1+part2)/2
 
-def KL_distance(X, Y, win=8):
-    chn_num = X.shape[1]
-    X_patch = torch.reshape(X, [win, win, chn_num, -1])
-    Y_patch = torch.reshape(Y, [win, win, chn_num, -1])
-    patch_num = (X.shape[2] // win) * (X.shape[3] // win)
+def cos(x, y):
+    return (1 - F.cosine_similarity(x, y, dim=-1)).mean(dim=2).float().sum(dim=1)
 
-    X_1D = torch.reshape(X_patch, [-1, chn_num * patch_num])
-    Y_1D = torch.reshape(Y_patch, [-1, chn_num * patch_num])
 
-    X_1D_pdf = X_1D
-    Y_1D_pdf = Y_1D
+def l2_maps(xs, ys):
+    """L2 for a list of layers with different shapes ``(B, ...)``."""
+    return sum(((x - y) ** 2).flatten(1).mean(dim=1).float() for x, y in zip(xs, ys))
 
-    kld = KL_div(X_1D_pdf, Y_1D_pdf)
 
-    # import pdb; pdb.set_trace()
+def cos_maps(xs, ys, ignore_invalid=False):
+    """Cosine distance along the last dimension for a list of layers.
 
-    L2 = ((X_1D - Y_1D) ** 2).sum(dim=0)
-    w = (1 / (torch.sqrt(torch.exp((- 1 / (kld + 10)))) * (kld + 10) ** 2))
+    ``ignore_invalid`` skips NaNs and zeroes infinities, which half precision
+    CLIP ResNet features produce for all-zero rows.
+    """
+    total = 0
+    for x, y in zip(xs, ys):
+        d = (1 - F.cosine_similarity(x, y, dim=-1)).reshape(len(x), -1)
+        if ignore_invalid:
+            d = d.masked_fill(torch.isinf(d), 0.0).nanmean(dim=1)
+        else:
+            d = d.mean(dim=1)
+        total = total + d.float()
+    return total
 
-    final = kld + L2 * w
 
-    return final.mean()
-    # return final.nanmean()
+def _to_columns(x, win=WINDOW):
+    """Pad (or crop) the last two dims to multiples of ``win`` and return ``(B, win*win, N)``."""
+    h, w = x.shape[-2:]
+    x = F.pad(x, (round(w / win) * win - w, 0, 0, round(h / win) * win - h))
+    return x.reshape(x.shape[0], win * win, -1)
 
-def ws_distance(X,Y,P=1,win=8,device='cuda'):
 
-    chn_num = X.shape[1]
+def _weighted_l2(x, y, div):
+    """Euclidean term of the distribution measures, down-weighted where ``div`` is large."""
+    w = 1 / (torch.sqrt(torch.exp(-1 / (div + 10))) * (div + 10) ** 2)
+    return ((x - y) ** 2).sum(dim=1) * w
 
-    X_patch   = torch.reshape(X,[win,win,chn_num,-1]).type(torch.cuda.FloatTensor)
-    Y_patch   = torch.reshape(Y,[win,win,chn_num,-1]).type(torch.cuda.FloatTensor)
-    patch_num = (X.shape[2]//win) * (X.shape[3]//win)
 
-    X_1D = torch.reshape(X_patch,[-1,chn_num*patch_num])
-    Y_1D = torch.reshape(Y_patch,[-1,chn_num*patch_num])
+def _compress(score):
+    # Rounding can push the score of identical images just below zero.
+    return torch.log(score.float().clamp(min=0) + 1) ** 0.25
 
-    interval = np.arange(0, X_1D.shape[0], 1)
-    all_samples = torch.from_numpy(interval).to(device).repeat([patch_num*chn_num,1]).t()
 
-    X_pdf = F.softmax(X_1D, dim=-1)
-    Y_pdf = F.softmax(Y_1D, dim=-1)
+def _probabilities(x, eps):
+    return torch.clamp(F.softmax(x, dim=1) + eps, min=eps)
 
-    wsd   = wasserstein_1d(all_samples, all_samples, X_pdf, Y_pdf, P)
 
-    L2 = ((X_1D - Y_1D) ** 2).sum(dim=0)
-    w  =  (1 / ( torch.sqrt(torch.exp( (- 1/(wsd+10) ))) * (wsd+10)**2))
+def _kl(log_q, p):
+    kl = F.kl_div(log_q, p, reduction='none').sum(dim=1)
+    return kl.masked_fill(kl == float('inf'), 0)
 
-    final = wsd + L2 * w
-    # final = wsd
 
-    return final.mean()
+def skld(x, y, eps=1e-10):
+    x, y = _to_columns(x), _to_columns(y)
+    p, q = _probabilities(x, eps), _probabilities(y, eps)
+    div = (_kl(q.log(), p) + _kl(p.log(), q)) / 2
+    return _compress((div + _weighted_l2(x, y, div)).mean(dim=1))
 
-def cos_dist(feats_dis, feats_ref, add_inf_handling=False):
-    if add_inf_handling:
-        similarity = (1 - F.cosine_similarity(feats_dis, feats_ref, dim=-1))
-        similarity[torch.isinf(similarity)] = 0.0
-        return similarity.nanmean().item()
-    else:
-        return (1 - F.cosine_similarity(feats_dis, feats_ref, dim=-1)).mean().item()
 
-def l2(feats_dis, feats_ref):
-    return ((feats_dis-feats_ref)**2).mean().item()
+def jsd(x, y, eps=1e-10):
+    p, q = _probabilities(_to_columns(x), eps), _probabilities(_to_columns(y), eps)
+    log_mean = ((p + q) / 2 + 1e-17).log()
+    return _compress(((_kl(log_mean, p) + _kl(log_mean, q)) / 2).mean(dim=1))
 
-SCALING_FACTOR = 1
-def swd_dist(feats_dis, feats_ref, device, Ndirection = 20):
-    b, dim, h, w = feats_ref.shape
-    n = h*w
 
-    feats_dis = feats_dis.view(b, dim, n).repeat(1, 1, SCALING_FACTOR*SCALING_FACTOR).float()
-    feats_ref = feats_ref.view(b, dim, n).repeat(1, 1, SCALING_FACTOR*SCALING_FACTOR).float()
+def wsd(x, y):
+    # One window at a time: the 1D optimal transport needs a lot of memory.
+    scores = []
+    for xi, yi in zip(_to_columns(x).float(), _to_columns(y).float()):
+        n = torch.arange(xi.shape[0], device=xi.device, dtype=xi.dtype)
+        n = n[:, None].expand_as(xi).contiguous()
+        div = wasserstein_1d(n, n, F.softmax(xi, dim=-1), F.softmax(yi, dim=-1), 1)
+        scores.append((div + _weighted_l2(xi[None], yi[None], div)).mean())
+    return _compress(torch.stack(scores))
 
-    # sample random directions
-    Ndirection = dim
 
-    directions = torch.randn(Ndirection, dim).to(device=device)
-    directions = directions / torch.sqrt(torch.sum(directions**2, dim=1, keepdim=True))
+def swd(x, y):
+    """Sliced Wasserstein distance over layers, with fixed random projections."""
+    layers = x.shape[1]
+    generator = torch.Generator().manual_seed(0)
+    directions = F.normalize(torch.randn(layers, layers, generator=generator), dim=1)
+    directions = directions.to(x.device)
 
-    # project activations over random directions
-    projected_activations_ref = torch.einsum('bdn,md->bmn', feats_dis, directions)
-    projected_activations_dis = torch.einsum('bdn,md->bmn', feats_ref, directions)
+    def project(feats):
+        return torch.einsum('bln,ml->bmn', feats.flatten(2).float(), directions).sort(dim=2)[0]
 
-    # sort the projections
-    sorted_activations_ref = torch.sort(projected_activations_ref, dim=2)[0]
-    sorted_activations_dis = torch.sort(projected_activations_dis, dim=2)[0]
+    return ((project(x) - project(y)) ** 2).mean(dim=1).sum(dim=1)
 
-    # L2 over sorted lists
-    return ((sorted_activations_ref-sorted_activations_dis)**2).mean(dim=1).cpu().numpy()[0]
 
-def js_div(p_output, q_output, get_softmax=True, epsilon=1e-10):
-    KLDivLoss = nn.KLDivLoss(reduction='none')
-    if get_softmax:
-        p_output = F.softmax(p_output, dim=0) + epsilon
-        q_output = F.softmax(q_output, dim=0) + epsilon
-    
-    # Ensure no values are below epsilon
-    p_output = torch.clamp(p_output, min=epsilon)
-    q_output = torch.clamp(q_output, min=epsilon)
-
-    log_mean_output = ((p_output + q_output )/2 + 1e-17).log()
-    part1 = KLDivLoss(log_mean_output, p_output).sum(dim=0)
-    part2 = KLDivLoss(log_mean_output, q_output).sum(dim=0)
-
-    part1[part1 == float('inf')] = 0
-    part2[part2 == float('inf')] = 0
-    
-    return (part1+part2)/2
-
-def js_distance(X, Y, P=2, win=8):
-    chn_num = X.shape[1]
-
-    X_patch = torch.reshape(X, [win, win, chn_num, -1])
-    Y_patch = torch.reshape(Y, [win, win, chn_num, -1])
-    patch_num = (X.shape[2] // win) * (X.shape[3] // win)
-
-    X_1D = torch.reshape(X_patch, [-1, chn_num * patch_num])
-    Y_1D = torch.reshape(Y_patch, [-1, chn_num * patch_num])
-
-    X_1D_pdf = X_1D
-    Y_1D_pdf = Y_1D
-
-    jsd = js_div(X_1D_pdf, Y_1D_pdf)
-
-    final = jsd
-
-    return final.mean()
+DISTANCES = {'l2': l2, 'cos': cos, 'skld': skld, 'jsd': jsd, 'wsd': wsd, 'swd': swd}

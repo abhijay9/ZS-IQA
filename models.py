@@ -1,6 +1,6 @@
-import torch
-import clip
-import open_clip
+import os
+import sys
+
 import torch.nn.functional as F
 
 # def normalize_embedding(embed):
@@ -10,6 +10,12 @@ import torch.nn.functional as F
 #     return (embed.T - torch.mean(embed, dim=1)).T
 
 def get_model(model_name, device):
+    # Backbone packages are imported on demand, so only the one in use is needed.
+    if "openclip" in model_name:
+        import open_clip
+    elif "clip" in model_name:
+        import clip
+
     if model_name == "clip_vitb32":
         model, transform = clip.load("ViT-B/32", jit=False, device=device)
         return model.visual
@@ -17,7 +23,6 @@ def get_model(model_name, device):
         model, transform = clip.load("ViT-B/32", jit=False, device=device)
         def model_forward(inp):
             embedding = model.encode_image(inp)
-            # import pdb; pdb.set_trace()
             return F.normalize(embedding, dim=-1)
         return model_forward
     if model_name == "clip_rn50":
@@ -27,35 +32,41 @@ def get_model(model_name, device):
         model, transform = clip.load("RN50", jit=False, device=device)
         def model_forward(inp):
             embedding = model.encode_image(inp)
-            # import pdb; pdb.set_trace()
             return F.normalize(embedding, dim=-1)
         return model_forward
     elif model_name == "openclip_vitb32_laion":
         model, _, preprocess = open_clip.create_model_and_transforms('ViT-B-32', pretrained='laion2b_s34b_b79k', device=device)
+        model.eval()  # open_clip returns models in training mode
         return model.visual
     elif model_name == "openclip_vitb32_laion_tecoa4":
         model, _, image_processor = open_clip.create_model_and_transforms('hf-hub:chs20/TeCoA4-ViT-B-32-laion2B-s34B-b79K', device=device)
+        model.eval()  # open_clip returns models in training mode
         return model.visual
     elif model_name == "embed_openclip_vitb32_laion_tecoa4":
         model, _, image_processor = open_clip.create_model_and_transforms('hf-hub:chs20/TeCoA4-ViT-B-32-laion2B-s34B-b79K', device=device)
+        model.eval()  # open_clip returns models in training mode
         def model_forward(inp):
             embedding = model.encode_image(inp)
             return F.normalize(embedding, dim=-1)
         return model_forward
     elif model_name == "openclip_convnext_laion_tecoa4":
         model, _, image_processor = open_clip.create_model_and_transforms('hf-hub:chs20/TeCoA4-convnext_base_w-laion2B-s13B-b82K-augreg', device=device)
+        model.eval()  # open_clip returns models in training mode
         return model.visual
     elif model_name == "embed_openclip_convnext_laion_tecoa4":
         model, _, image_processor = open_clip.create_model_and_transforms('hf-hub:chs20/TeCoA4-convnext_base_w-laion2B-s13B-b82K-augreg', device=device)
+        model.eval()  # open_clip returns models in training mode
         def model_forward(inp):
             embedding = model.encode_image(inp)
             return F.normalize(embedding, dim=-1)
         return model_forward
     elif model_name == "openclip_convnext_base":
         model, preprocess_train, preprocess_val = open_clip.create_model_and_transforms('hf-hub:laion/CLIP-convnext_base_w-laion2B-s13B-b82K', device=device)
+        model.eval()  # open_clip returns models in training mode
         return model.visual
     elif model_name == "embed_openclip_convnext_base":
         model, preprocess_train, preprocess_val = open_clip.create_model_and_transforms('hf-hub:laion/CLIP-convnext_base_w-laion2B-s13B-b82K', device=device)
+        model.eval()  # open_clip returns models in training mode
         def model_forward(inp):
             embedding = model.encode_image(inp)
             return F.normalize(embedding, dim=-1)
@@ -71,7 +82,6 @@ def get_model(model_name, device):
     #         outputs = model(inp)
     #         import pdb; pdb.set_trace()
     #         last_hidden_states = outputs.last_hidden_state
-    #         # import pdb; pdb.set_trace()
     #         return F.normalize(last_hidden_states, dim=-1)
     #     return model_forward
     elif model_name == "dinov1":
@@ -84,7 +94,6 @@ def get_model(model_name, device):
         def model_forward(inp):
             outputs = model(inp)
             last_hidden_states = outputs.last_hidden_state
-            # import pdb; pdb.set_trace()
             return F.normalize(last_hidden_states, dim=-1)
         return model_forward
     elif model_name == "dinov2":
@@ -97,7 +106,6 @@ def get_model(model_name, device):
         def model_forward(inp):
             outputs = model(inp)
             last_hidden_states = outputs.last_hidden_state
-            # import pdb; pdb.set_trace()
             return F.normalize(last_hidden_states, dim=-1)
         return model_forward
     elif model_name == "fsim":
@@ -147,8 +155,8 @@ def get_model(model_name, device):
             import lpips
             return  lpips.LPIPS(net='vgg').to(device=device)
     elif "deep_" in model_name:
-        import sys
-        sys.path.append("/home/abhijay/Documents/work/clip_test/")
+        # Folder that contains the DeepDistanceMeasures package, see the README.
+        sys.path.append(os.environ.get("DEEP_DISTANCE_MEASURES", "."))
         if "_kld_vgg" in model_name:
             from DeepDistanceMeasures.DeepKLD_VGG import DeepKLD
             model = DeepKLD().to(device)
@@ -178,5 +186,4 @@ def get_model(model_name, device):
     #     model, _, image_processor = open_clip.create_model_and_transforms('hf-hub:chs20/TeCoA4-ViT-B-32-laion2B-s34B-b79K', device=device)
     #     return model
     
-    else:
-        ValueError
+    raise ValueError(f"Unknown model {model_name!r}.")

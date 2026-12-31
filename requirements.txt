@@ -1,4 +1,15 @@
-transformers
+torch
 torchvision
+transformers>=4.40
+git+https://github.com/openai/CLIP.git
 open_clip_torch
 POT
+numpy
+pandas
+Pillow>=9.1
+scipy
+tqdm
+# Only for the baseline metrics (fsim, msssim, psnr, dists, lpips, stlpips)
+# pyiqa
+# lpips
+# DISTS-pytorch

@@ -5,19 +5,16 @@ import numpy as np
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument("-dat", '--dataset', type=str, default=['live', 'tid2013', 'pipal'], help='datasets to test on: [live],[tid2013],[pipal]')
+    parser.add_argument("-dat", '--dataset', type=str, default='live', help='datasets to test on: [live],[tid2013],[pipal]')
     parser.add_argument("-f", '--scoreFilename', type=str, default="", help='score filename')
+    parser.add_argument("-sdir", '--savedir', type=str, default='results', help='dir with the score files')
     parser.add_argument("-t", '--type', type=str, default='all', help='')
     args = parser.parse_args()
 
     if args.scoreFilename == "":
-        ValueError
+        parser.error("-f/--scoreFilename is required")
     else:
-        # results = pd.read_csv("results/"+args.dataset+"_"+args.scoreFilename+".csv")
-        # results = pd.read_csv("results_aug24/"+args.dataset+"_"+args.scoreFilename+".csv")
-        # results = pd.read_csv("results_aug27/"+args.dataset+"_"+args.scoreFilename+".csv")
-        # results = pd.read_csv("results_aug30/"+args.dataset+"_"+args.scoreFilename+".csv")
-        results = pd.read_csv("results_downsampled/"+args.dataset+"_"+args.scoreFilename+".csv")
+        results = pd.read_csv(args.savedir+"/"+args.dataset+"_"+args.scoreFilename+".csv")
         if "pipal" in args.dataset:
             results["pred"] = -results["pred"]
         if "psnr" in args.scoreFilename:

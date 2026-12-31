@@ -1,45 +1,52 @@
+import os
 from glob import glob
 
-def get_dataset(dataset):
-    if dataset == "live":
-        data_path = "/media/abhijay/rohu/work/shark_imp_backup/live/"
-        with open(data_path+"LIVE/live.txt","r") as f:
-            lines = f.readlines()
-            lines = lines[1:]
-            return DatasetIter(dataset, data_path, lines)
-    elif dataset == "tid2013":
-        data_path = "/media/abhijay/rohu/work/shark_imp_backup/tid13/"
-        with open(data_path+"mos_with_names.txt","r") as f:
-            lines = f.readlines()
-            return DatasetIter(dataset, data_path, lines)
-    elif dataset == "pipal":
-        data_path = "/home/abhijay/Documents/work/Train/"
-        train_labels = glob(data_path+"Train_Label/*")
-        lines = [line for labels in train_labels for line in open(labels,"r").readlines()]
-        return DatasetIter(dataset, data_path, lines)
-    else:
-        raise ValueError
-    return lines
 
-class DatasetIter:
-    def __init__(self, dataset, data_path, lines):
-        self.lines = lines
-        self.data_path = data_path
-        self.dataset = dataset
-    def __len__(self):
-        return len(self.lines)
-    def __iter__(self):
-        for line in self.lines:
-            if self.dataset == "live":
-                dis_name, _, ref_name, mosScore = line.strip().split(",")
-            elif self.dataset == "tid2013":
-                mosScore, dis_name = line.strip().split(" ")
-                mosScore = 100.-float(mosScore)
-                ref_name = "reference_images/"+("_".join(dis_name.split("_")[0:1])+".bmp").upper()
-                dis_name = "distorted_images/"+dis_name
-            elif self.dataset == "pipal":
-                dis_name, mosScore = line.strip().split(",")
-                ref_name = "Train_Ref/"+dis_name.split("_")[0]+".bmp"
-                dis_name = "Train_Dis/"+dis_name
+def get_dataset(dataset, root=None):
+    """Return a list of ``{"ref_im", "dis_im", "mos"}`` for ``live``, ``tid2013`` or ``pipal``."""
+    if dataset not in LOADERS:
+        raise ValueError(f"Unknown dataset {dataset!r}; choose from {list(LOADERS)}.")
+    root = root or os.path.join(os.environ.get("ZSIQA_DATA", "data"), dataset)
+    items = LOADERS[dataset](root)
+    if not items:
+        raise FileNotFoundError(f"No {dataset} images found in {root}.")
+    return items
 
-            yield {"ref_im": self.data_path+ref_name, "dis_im": self.data_path+dis_name, "mos": mosScore}
+
+def _item(root, ref, dis, mos):
+    return {"ref_im": os.path.join(root, ref), "dis_im": os.path.join(root, dis), "mos": float(mos)}
+
+
+def load_live(root):
+    """LIVE release 2, as distributed (realigned DMOS, reference copies excluded)."""
+    from scipy.io import loadmat
+    dmos = loadmat(os.path.join(root, "dmos_realigned.mat"))
+    refs = loadmat(os.path.join(root, "refnames_all.mat"))["refnames_all"][0]
+    names = [f"{folder}/img{i + 1}.bmp"
+             for folder, n in (("jp2k", 227), ("jpeg", 233), ("wn", 174), ("gblur", 174), ("fastfading", 174))
+             for i in range(n)]
+    return [_item(root, "refimgs/" + str(ref[0]), name, mos)
+            for name, ref, mos, orig in zip(names, refs, dmos["dmos_new"][0], dmos["orgs"][0]) if not orig]
+
+
+def load_tid2013(root):
+    """TID2013, as distributed. The score is ``100 - MOS``."""
+    refs = {os.path.basename(p).lower(): os.path.relpath(p, root) for p in glob(os.path.join(root, "reference_images/*"))}
+    dists = {os.path.basename(p).lower(): os.path.relpath(p, root) for p in glob(os.path.join(root, "distorted_images/*"))}
+    with open(os.path.join(root, "mos_with_names.txt")) as f:
+        rows = [line.split() for line in f if line.strip()]
+    return [_item(root, refs[name.split("_")[0].lower() + ".bmp"], dists[name.lower()], 100. - float(mos)) for mos, name in rows]
+
+
+def load_pipal(root):
+    """PIPAL training set: ``Train_Ref``, ``Train_Dis`` and ``Train_Label``."""
+    items = []
+    for path in sorted(glob(os.path.join(root, "Train_Label/*"))):
+        with open(path) as f:
+            for line in f:
+                name, mos = line.strip().split(",")
+                items.append(_item(root, "Train_Ref/" + name.split("_")[0] + ".bmp", "Train_Dis/" + name, mos))
+    return items
+
+
+LOADERS = {"live": load_live, "tid2013": load_tid2013, "pipal": load_pipal}
